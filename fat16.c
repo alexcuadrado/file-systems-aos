@@ -388,6 +388,210 @@ void fat16_tree(const char *filesystem_path)
     fclose(fs_file);
 }
 
+// Parse a path string into its component parts
+static void parse_path(const char *path, char **parts, int *num_parts)
+{
+    char *path_copy = strdup(path);
+    if (!path_copy) {
+        printf("Error: Memory allocation failed\n");
+        *num_parts = 0;
+        return;
+    }
+    
+    *num_parts = 0;
+    char *token = strtok(path_copy, "/\\");
+    
+    while (token != NULL && *num_parts < 256) { // Limitar a 256 componentes
+        parts[(*num_parts)++] = strdup(token);
+        token = strtok(NULL, "/\\");
+    }
+    
+    free(path_copy);
+}
+
+// Free memory allocated by parse_path
+static void free_path_parts(char **parts, int num_parts)
+{
+    for (int i = 0; i < num_parts; i++) {
+        free(parts[i]);
+    }
+}
+
+// Convert filename string to FAT16 8.3 format (uppercase, space padded)
+static void filename_to_83(const char *filename, char *name, char *ext)
+{
+    // Initialize with spaces
+    memset(name, ' ', 8);
+    memset(ext, ' ', 3);
+    
+    const char *dot = strrchr(filename, '.');
+    size_t name_len;
+    
+    if (dot) {
+        // We have an extension
+        name_len = dot - filename;
+        if (name_len > 8) name_len = 8; // Truncate to 8 chars
+        
+        // Copy name part (without extension)
+        for (size_t i = 0; i < name_len; i++) {
+            char c = filename[i];
+            if (c >= 'a' && c <= 'z') {
+                c = c - 32; // Convert to uppercase
+            }
+            name[i] = c;
+        }
+        
+        // Copy extension (without the dot)
+        dot++;
+        for (size_t i = 0; i < 3 && dot[i]; i++) {
+            char c = dot[i];
+            if (c >= 'a' && c <= 'z') {
+                c = c - 32; // Convert to uppercase
+            }
+            ext[i] = c;
+        }
+    } else {
+        // No extension
+        name_len = strlen(filename);
+        if (name_len > 8) name_len = 8; // Truncate to 8 chars
+        
+        // Copy name part
+        for (size_t i = 0; i < name_len; i++) {
+            char c = filename[i];
+            if (c >= 'a' && c <= 'z') {
+                c = c - 32; // Convert to uppercase
+            }
+            name[i] = c;
+        }
+    }
+}
+
+// Find a directory entry by name in the specified directory
+static int find_entry(FILE *fs_file, fat16_boot_sector *bs, uint16_t dir_cluster, 
+                     int is_root, const char *search_name, fat16_directory_entry *result)
+{
+    fat16_directory_entry *entries;
+    uint32_t max_entries;
+    uint32_t entry_idx = 0;
+    
+    char search_name_83[8];
+    char search_ext_83[3];
+    filename_to_83(search_name, search_name_83, search_ext_83);
+    
+    if (is_root) {
+        // Root directory handling
+        uint32_t rootDirSectors = ((bs->rootEntCnt * 32) + (bs->bytsPerSec - 1)) / bs->bytsPerSec;
+        uint32_t firstRootDirSector = bs->rsvdSecCnt + (bs->numFATs * bs->FATSz16);
+        
+        fseek(fs_file, firstRootDirSector * bs->bytsPerSec, SEEK_SET);
+        
+        entries = (fat16_directory_entry *)malloc(rootDirSectors * bs->bytsPerSec);
+        if (!entries) {
+            printf("Error: Memory allocation failed\n");
+            return 0;
+        }
+        
+        fread(entries, bs->bytsPerSec, rootDirSectors, fs_file);
+        max_entries = bs->rootEntCnt;
+    } else {
+        // Subdirectory handling
+        uint32_t cluster_size = bs->bytsPerSec * bs->secPerClus;
+        uint16_t current_cluster = dir_cluster;
+        uint32_t total_size = 0;
+        
+        // Calculate total size needed
+        while (current_cluster < 0xFFF8) {
+            total_size += cluster_size;
+            current_cluster = get_next_cluster(fs_file, bs, current_cluster);
+        }
+        
+        entries = (fat16_directory_entry *)malloc(total_size);
+        if (!entries) {
+            printf("Error: Memory allocation failed\n");
+            return 0;
+        }
+        
+        current_cluster = dir_cluster;
+        uint32_t offset = 0;
+        
+        // Read all clusters of the directory
+        while (current_cluster < 0xFFF8) {
+            read_cluster(fs_file, bs, current_cluster, (uint8_t *)entries + offset);
+            offset += cluster_size;
+            current_cluster = get_next_cluster(fs_file, bs, current_cluster);
+        }
+        
+        max_entries = total_size / sizeof(fat16_directory_entry);
+    }
+    
+    int found = 0;
+    
+    // Search through all entries
+    while (entry_idx < max_entries) {
+        fat16_directory_entry *entry = &entries[entry_idx++];
+        
+        if (entry->name[0] == 0) {
+            break; // End of directory
+        }
+        
+        if ((uint8_t)entry->name[0] == 0xE5 || entry->attr == ATTR_VOLUME_ID) {
+            continue; // Skip deleted entries and volume labels
+        }
+        
+        if ((entry->attr & ATTR_LONG_NAME) == ATTR_LONG_NAME) {
+            continue; // Skip long name entries
+        }
+        
+        // Check if this entry matches our search
+        if (memcmp(entry->name, search_name_83, 8) == 0 && 
+            memcmp(entry->ext, search_ext_83, 3) == 0) {
+            memcpy(result, entry, sizeof(fat16_directory_entry));
+            found = 1;
+            break;
+        }
+    }
+    
+    free(entries);
+    return found;
+}
+
+// Read a file content following the FAT chain
+static void read_file_content(FILE *fs_file, fat16_boot_sector *bs, uint16_t start_cluster, uint32_t file_size)
+{
+    uint32_t cluster_size = bs->bytsPerSec * bs->secPerClus;
+    uint16_t current_cluster = start_cluster;
+    uint32_t bytes_read = 0;
+    uint8_t *cluster_buffer = (uint8_t *)malloc(cluster_size);
+    
+    if (!cluster_buffer) {
+        printf("Error: Memory allocation failed\n");
+        return;
+    }
+    
+    while (current_cluster < 0xFFF8 && bytes_read < file_size) {
+        // Read this cluster
+        read_cluster(fs_file, bs, current_cluster, cluster_buffer);
+        
+        // Output the data from this cluster
+        uint32_t bytes_to_output = cluster_size;
+        if (bytes_read + bytes_to_output > file_size) {
+            bytes_to_output = file_size - bytes_read;
+        }
+        
+        // Write to stdout, handling text data appropriately
+        for (uint32_t i = 0; i < bytes_to_output; i++) {
+            putchar(cluster_buffer[i]);
+        }
+        
+        bytes_read += bytes_to_output;
+        
+        // Get next cluster
+        current_cluster = get_next_cluster(fs_file, bs, current_cluster);
+    }
+    
+    free(cluster_buffer);
+}
+
 void fat16_cat(const char *filesystem_path, const char *file_path)
 {
     if (!is_fat16(filesystem_path))
@@ -396,8 +600,78 @@ void fat16_cat(const char *filesystem_path, const char *file_path)
         return;
     }
 
-    printf("FAT16 File Contents of '%s' in '%s':\n", file_path, filesystem_path);
-    printf("----------------------------------------------\n");
-    printf("File reading functionality is a placeholder.\n");
-    printf("This would require implementing FAT chain traversal and file data reading.\n");
+    FILE *fs_file = fopen(filesystem_path, "rb");
+    if (!fs_file)
+    {
+        printf("Error: Unable to open filesystem at %s\n", filesystem_path);
+        return;
+    }
+
+    fat16_boot_sector bs;
+    
+    // Read the boot sector
+    fread(&bs, sizeof(fat16_boot_sector), 1, fs_file);
+    
+    // Parse the file path
+    char *path_parts[256]; // Maximum path components
+    int num_parts = 0;
+    parse_path(file_path, path_parts, &num_parts);
+    
+    if (num_parts == 0) {
+        printf("Error: Invalid file path\n");
+        fclose(fs_file);
+        return;
+    }
+    
+    // Start from the root directory
+    uint16_t current_dir_cluster = 0;
+    int is_root = 1;
+    fat16_directory_entry entry;
+    int found = 0;
+    
+    // Navigate through the directory structure
+    for (int i = 0; i < num_parts; i++) {
+        found = find_entry(fs_file, &bs, current_dir_cluster, is_root, path_parts[i], &entry);
+        
+        if (!found) {
+            printf("Error: Path component '%s' not found\n", path_parts[i]);
+            free_path_parts(path_parts, num_parts);
+            fclose(fs_file);
+            return;
+        }
+        
+        // If this is the last component, it should be a file
+        if (i == num_parts - 1) {
+            if (entry.attr & ATTR_DIRECTORY) {
+                printf("Error: '%s' is a directory, not a file\n", path_parts[i]);
+                free_path_parts(path_parts, num_parts);
+                fclose(fs_file);
+                return;
+            }
+            
+            // We found the file!
+            break;
+        } else {
+            // This should be a directory for navigation
+            if (!(entry.attr & ATTR_DIRECTORY)) {
+                printf("Error: '%s' is a file, not a directory\n", path_parts[i]);
+                free_path_parts(path_parts, num_parts);
+                fclose(fs_file);
+                return;
+            }
+            
+            // Move to this directory
+            current_dir_cluster = entry.firstCluster;
+            is_root = 0;
+        }
+    }
+    
+    if (found) {        
+        // Read and output the file content
+        read_file_content(fs_file, &bs, entry.firstCluster, entry.fileSize);
+        printf("\n"); // Add a newline at the end
+    }
+    
+    free_path_parts(path_parts, num_parts);
+    fclose(fs_file);
 }
