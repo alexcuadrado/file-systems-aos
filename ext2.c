@@ -208,6 +208,14 @@ typedef struct {
     uint32_t bg_reserved[3];       // Reserved
 } __attribute__((packed)) ext2_group_desc;
 
+
+
+// PASOS: 
+// 1. MIRAR EN QUE BLOQUE ESTA EL INODO
+// 2. MIRAR LA BLOCK GROUP DESC TABLE PARA LOCALIZAR LA TABLA DE INODOS
+// 3. BUSCAR EN LA TABLA EL INDICE DEL INODO QUE QUEREMOS
+// 4. LEER ESE INODO
+
 // Read an inode from the filesystem
 ext2_inode *read_inode(FILE *fs_file, ext2_super_block *sb, uint32_t inode_no) {
     // Inode numbers start at 1, but array indices start at 0
@@ -241,6 +249,12 @@ ext2_inode *read_inode(FILE *fs_file, ext2_super_block *sb, uint32_t inode_no) {
     return inode;
 }
 
+
+// PASOS:
+// 1. CALCULAR EL TAMAÑO DE BLOQUE (MIRANDO EN SUPERBLOQUE)
+// 2. CALCULAR EL OFFSET, HASTA EL BLOQUE QUE SE QUIERE LEER 
+// SI QUIERO BLOQUE 2, ME MOVERE 2 * BLOCKSIZE
+
 // Read block content
 void *read_block(FILE *fs_file, ext2_super_block *sb, uint32_t block_no) {
     uint32_t block_size = 1024 << sb->s_log_block_size;
@@ -258,15 +272,32 @@ void *read_block(FILE *fs_file, ext2_super_block *sb, uint32_t block_no) {
     return block;
 }
 
+
+// MIRAMOS EN EL CAMPO i_mode DEL INODO PARA VER QUE TIPO DE ARHIVO ES
 // Print file type
 void print_file_type(uint16_t mode) {
     if (mode & EXT2_S_IFDIR)
         printf("d");
-    else if (mode & EXT2_S_IFREG)
+    else if (mode & EXT2_S_IFREG) // archivo normal
         printf("-");
     else
         printf("?");
 }
+
+// -------------------------------------------------------------------------------
+// PASOS:
+// 1. LEER INODO, EMPEZANDO POR INODO 2 QUE ES LA RAIZ (1 LLAMADA) 
+// 2. COMPRUEBA SI ES UN DIRECTORIO, SI LO ES TERMINA 
+// 3. CALCULAR TAMAÑO DE BLOQUE PARA SABER CUANDO SE ACABA DE LEER UN BLOQUE Y PASAR AL SIGUIENTE 
+// 4. LEER BLOQUE
+// 5. PARA CADA BLOQUE:
+//        Leer todas las ext2_dir_entry (los directorios)
+//        LEER EL INODO DEL DIRECTORIO (si no tiene o no tiene records lo salta)
+//        MIRAR NOMBRE DEL ARCHIVO
+//        SI SON ARHVIOS OCULTOS (".","..") IGNORAMOS
+//        IMPRIMIR TIPO DE ARCHIVO (normal o dir) 
+//        SI ES ARCHIVO NORMAL IMPRIME TAMAÑO, SINO NUEVA LLAMADA RECURSIVA AUMENTANDO EL NIVEL,PASANDOLE EL INODO DE ESE DIR ENTRY
+// UNA VEZ YA HEMOS ACABADO LIBERAMOS LA MEM UTILIZADA
 
 // Print directory tree recursively
 void print_directory(FILE *fs_file, ext2_super_block *sb, uint32_t inode_no, int level) {
@@ -362,6 +393,24 @@ void ext2_tree(const char *filesystem_path) {
     fclose(fs_file);
 }
 
+// -------------------------------------------------------------------------------
+
+
+
+// PASOS:
+// 1. EMEPEZAMOS DESDE LA ROOT COMO SIEMPRE INODE 2
+// 2. Divide la ruta en tokens usando '/' como separador ("dir1/dir2/file").
+// 3. PARA CADA TOKEN:
+//    LEER INODO ACTUAL
+//    COMPROBAR SI ES DIRECTORIO (SINO, ERROR Y FUERA)
+//    CALCULAR BLOCK SIZE
+//    BUSCAR EL TOKEN EN LOS 12 BLOQUES DIRECTOS DEL INODO
+//       LEEMOS CADA BLOQUE DE ESOS 12.
+//       - POR BLOQUE LEER CADA BLOCK ENTRY:
+//           - SI ES NULA (inode == 0 o rec_len == 0) SALTA.
+//           - EXTRAER NOMBRE DEL ARCHIVO O DIR.
+//           - SI EL NOMBRE DEL ARCHIVO ES COMO EL TOKEN, GUARDA EL INODO Y SALE
+
 // Find a file by path and return its inode number
 uint32_t find_file_inode(FILE *fs_file, ext2_super_block *sb, const char *path) {
     // Start from root directory (inode 2)
@@ -449,6 +498,14 @@ uint32_t find_file_inode(FILE *fs_file, ext2_super_block *sb, const char *path) 
     return current_inode;
 }
 
+
+// PASOS:
+// DADO UN INODO, QUE REPRESENTA UN ARCHIVO REGULAR, QUEREMOS LEER SU CONTENIDO
+// 1. CALCULAR TAMAÑO DEL BLOQUE PARA SABER CUANDO ACABAMOS DE LEER UN BLOQUE
+// 2. MIRAR EL INODE SIZE PARA SABER CUANTO COMO MAX PUEDE PESAR NUESTRA FILE
+// 3. MIRAR LOS BLOQUES DIRECTOS A LOS QUE APUNTA EL INODO (DONDE ESTARAN LOS DATOS DEL FILE)
+// 4. LEER LOS BYTES DE TODOS ESOS BLOQUES PARA CONSEGUIR ELARCHIVO COMPLETO
+
 // Read the content of a regular file
 void read_file_content(FILE *fs_file, ext2_super_block *sb, uint32_t inode_no) {
     ext2_inode *inode = read_inode(fs_file, sb, inode_no);
@@ -485,6 +542,9 @@ void read_file_content(FILE *fs_file, ext2_super_block *sb, uint32_t inode_no) {
     
     free(inode);
 }
+
+// GRACIAS A LA FUNCION DE ENCONTRAR EL INNODO DE UN PATH YA SABEMOS EL INDICE DEL INODO DE ESA FILE
+// GTRACIAS A LA FUNCION DE READ FILE CONTENT, PODEMOS LEER EL CONTENIDO DE ESA FILE
 
 void ext2_cat(const char *filesystem_path, const char *file_path) {
     if (!is_ext2(filesystem_path)) {
