@@ -379,9 +379,6 @@ void fat16_tree(const char *filesystem_path)
     // Read the boot sector
     fread(&bs, sizeof(fat16_boot_sector), 1, fs_file);
     
-    printf("FAT16 Directory Tree for '%s':\n", filesystem_path);
-    printf("-------------------------------\n");
-    
     // Starting from the root directory
     display_directory(fs_file, &bs, 0, 0, 1);
     
