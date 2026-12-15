@@ -5,10 +5,10 @@ CFLAGS = -Wall -Wextra
 TARGET = fsutils
 
 # Fuentes
-SRCS = main.c funciones.c
+SRCS = main.c ext2.c fat16.c
 
 # Headers
-HEADERS = funciones.h
+HEADERS = ext2.h fat16.h
 
 # Objetos generados a partir de las fuentes
 OBJS = $(SRCS:.c=.o)
